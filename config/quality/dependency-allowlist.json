@@ -146,6 +146,7 @@
     "ws",
     "wtfnode",
     "xxhash-wasm",
+    "yaml",
     "yazl",
     "zod",
     "zustand"
