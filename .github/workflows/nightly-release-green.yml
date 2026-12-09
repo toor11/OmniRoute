@@ -192,8 +192,13 @@ jobs:
           if [ -n "$EXISTING" ]; then
             gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body-file issue-body.md
             echo "Updated existing issue #$EXISTING"
+          elif gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --label base-red --body-file issue-body.md; then
+            echo "Opened tracking issue"
           else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --label base-red --body-file issue-body.md
+            # Issues can be disabled (or the `base-red` label absent) on a fresh repo.
+            # That must not turn an otherwise-passing run red: the failing run URL above
+            # is still the signal, so degrade to a warning.
+            echo "::warning::Could not open the tracking issue (issues disabled or label missing). The run above carries the failure detail."
           fi
 
       - name: Upload report artifact
@@ -223,21 +228,40 @@ jobs:
       API_KEY_SECRET: ci-nightly-api-key-secret-long
       DISABLE_SQLITE_AUTO_BACKUP: "true"
     steps:
+      # `main` is not guaranteed to exist: this repo's integration branch is the
+      # active release/v*, and a scheduled run otherwise dies in checkout with
+      # "A branch or tag with the name 'main' could not be found" on every run.
+      - name: Check whether the main branch exists
+        id: main_ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/branches/main" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No 'main' branch in ${GITHUB_REPOSITORY} — skipping the main-green arm. release-green still validates the active release branch."
+          fi
+
       - uses: actions/checkout@v7
+        if: steps.main_ref.outputs.exists == 'true'
         with:
           ref: main # literal — no injection surface; scheduled runs default to the repo default branch (a release/v*), so pin main explicitly
           fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@v7
+        if: steps.main_ref.outputs.exists == 'true'
         with:
           node-version: "24"
           cache: npm
 
       - uses: ./.github/actions/npm-ci-retry
+        if: steps.main_ref.outputs.exists == 'true'
 
       - name: Main-green validation
         id: validate
+        if: steps.main_ref.outputs.exists == 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -258,7 +282,7 @@ jobs:
           cat main-green.log
 
       - name: Open / update tracking issue on HARD failure
-        if: steps.validate.outputs.exit != '0'
+        if: steps.main_ref.outputs.exists == 'true' && steps.validate.outputs.exit != '0'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -290,12 +314,17 @@ jobs:
           if [ -n "$EXISTING" ]; then
             gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body-file issue-body.md
             echo "Updated existing issue #$EXISTING"
+          elif gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --label base-red --body-file issue-body.md; then
+            echo "Opened tracking issue"
           else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --label base-red --body-file issue-body.md
+            # Issues can be disabled (or the `base-red` label absent) on a fresh repo.
+            # That must not turn an otherwise-passing run red: the failing run URL above
+            # is still the signal, so degrade to a warning.
+            echo "::warning::Could not open the tracking issue (issues disabled or label missing). The run above carries the failure detail."
           fi
 
       - name: Upload report artifact
-        if: always()
+        if: always() && steps.main_ref.outputs.exists == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: main-green-report
