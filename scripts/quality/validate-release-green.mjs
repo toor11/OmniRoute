@@ -618,35 +618,37 @@ async function main() {
     // with 15 such reds). They run SILENTLY for many minutes; the announce line above + these
     // hard ceilings keep a long-but-healthy run from being mistaken for a hang (the ceiling also
     // converts a genuine DB-handle hang into a visible failure instead of an infinite block).
-    // The slow suites are INDEPENDENT processes (each self-isolates DATA_DIR) with
-    // no shared state, so they run CONCURRENTLY — the pre-flight wall time becomes
-    // ~the slowest single suite instead of their sum (unit ~25-35min + vitest
-    // ~3-8min + integration ~3-10min + pack-artifact ~15min was ~1h serial in the
-    // v3.8.45 run). pack-artifact (--with-build) joins the same wave. Integration
-    // runs ONLY on the release PR full CI, so a regression here is invisible until
+    // The lanes run ONE AT A TIME, in this order: unit → integration → vitest → package build.
+    // They used to run as one Promise.all wave (v3.8.45, for wall time). That wave is what
+    // killed the 2026-12-11 scheduled sweep on `ubuntu-latest` (4 vCPU / 16 GB): the package
+    // build alone needs 14-16 GB, next to a unit suite that runs with `--max-old-space-size=8192`
+    // and `--test-concurrency=4`, plus integration and vitest. The step ran 57 min, never
+    // emitted a result and the runner died (`hosted runner lost communication`). The build is
+    // therefore last and alone, and every lane announces itself before it starts (its output is
+    // still buffered by execFile, but the announce line survives on stderr).
+    // Integration runs ONLY on the release PR full CI, so a regression here is invisible until
     // release — that is why it is a HARD pre-flight gate.
     const slow = [
       {
         // Raised 45→100min 2026-08-05: a hermetic-env run on the loaded devbox
         // (load 7-26) was still inside invocation 1 of 3 at 76min when killed;
         // contention factor 2-3× was measured against idle windows, and no idle
-        // measurement exists yet. The pre-flight's REAL condition is exactly
-        // this contended one (unit runs in Promise.all with integration+vitest
-        // plus whatever else the devbox carries), and there 45min provably
-        // killed a healthy suite and fabricated a false base-red. The ceiling's
-        // purpose — turning a genuine hang (stuck SQLite handle = zero progress
-        // forever) into a visible failure — survives at 100min.
-        // Measured on idle .113: unavailable (checkout not found). Tightened to 80min from 100min as a conservative step. TODO: re-measure on idle .113 and tighten to ~1.8× measured.
+        // measurement exists yet. The pre-flight's REAL condition used to be this contended
+        // one (unit ran in the Promise.all wave with integration+vitest plus whatever else
+        // the box carried), and there 45min provably killed a healthy suite and fabricated a
+        // false base-red. The lanes are sequential since the 2026-12-11 runner death, so the
+        // ceiling now covers an uncontended run; it still turns a stuck SQLite handle
+        // (zero progress forever) into a visible failure.
+        // Back to 150min 2026-12-12: the lane now runs ALONE on `ubuntu-latest` (4 vCPU), and
+        // `test:unit:ci` is ci.yml's whole 8-shard matrix serialized onto that one box — the
+        // hosted shards measure 8-13min each (7th: 12:36:03→12:45:32), i.e. ~65-105min of
+        // 4-core wall time, plus the dashboard + serial invocations. 80min would have killed a
+        // healthy lane purely for being slow, which is not what a hang ceiling is for.
         id: "unit",
-        label: "Unit tests (full suite, CI concurrency — ~30-50min idle, up to ~80min under load (awaiting idle .113 measurement, #9532))",
+        label:
+          "Unit tests (full suite, CI concurrency — ~65-105min on 4 vCPU, up to ~150min under load (awaiting idle .113 measurement, #9532))",
         args: ["run", "test:unit:ci"],
-        timeout: 80 * 60 * 1000,
-      },
-      {
-        id: "vitest",
-        label: "Vitest (MCP / autoCombo / cache — ~3-8min)",
-        args: ["run", "test:vitest"],
-        timeout: 15 * 60 * 1000,
+        timeout: 150 * 60 * 1000,
       },
       {
         // Measured 2026-08-05 on an idle 16-core box: 22m08s hermetic (935 tests,
@@ -660,30 +662,40 @@ async function main() {
         args: ["run", "test:integration"],
         timeout: 40 * 60 * 1000,
       },
+      {
+        id: "vitest",
+        label: "Vitest (MCP / autoCombo / cache — ~3-8min)",
+        args: ["run", "test:vitest"],
+        timeout: 15 * 60 * 1000,
+      },
     ];
     if (WITH_BUILD) {
+      // Last, alone: ci.yml's unit and integration jobs never see a built tree either, and the
+      // build's 14-16 GB working set may not share the box with a running suite (see above).
       slow.push({
         id: "pack-artifact",
         label: "Package artifact (npm pack policy)",
         args: ["run", "check:pack-artifact"],
-        timeout: 20 * 60 * 1000,
+        // check:pack-artifact builds dist/ via build:cli when staging is absent, which this
+        // repo has measured at up to 52 min plus ~8 min of packing. The old 20min ceiling
+        // could not pass even on a quiet box; 60min still turns a genuine hang into a red.
+        timeout: 60 * 60 * 1000,
       });
     }
-    slow.forEach((g) => announce(`${g.label} [parallel]`));
-    const slowResults = await Promise.all(
-      slow.map((g) => runAsync(npmCmd, g.args, { timeout: g.timeout }))
-    );
-    slow.forEach((g, i) => {
-      const { code, out } = slowResults[i];
-      saveGateLog(g.id, out);
+    const slowResults = [];
+    for (const g of slow) {
+      announce(g.label);
+      const result = await runAsync(npmCmd, g.args, { timeout: g.timeout });
+      saveGateLog(g.id, result.out);
+      slowResults.push(result);
       record({
         id: g.id,
         label: g.label,
         kind: "hard",
-        ok: code === 0,
-        detail: code === 0 ? "pass" : firstFailureLine(out),
+        ok: result.code === 0,
+        detail: result.code === 0 ? "pass" : firstFailureLine(result.out),
       });
-    });
+    }
 
     if (WITH_BUILD) {
       // WS1.2 (#7065 class): boot the REAL packed tarball from a clean install.
@@ -722,7 +734,7 @@ async function main() {
   } else if (WITH_BUILD) {
     // --with-build without the suites (--quick): still verify the package artifact.
     const { code, out } = await runAsync(npmCmd, ["run", "check:pack-artifact"], {
-      timeout: 20 * 60 * 1000,
+      timeout: 60 * 60 * 1000,
     });
     saveGateLog("pack-artifact", out);
     record({

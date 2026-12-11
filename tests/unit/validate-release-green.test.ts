@@ -219,23 +219,48 @@ test("pre-flight --hermetic scrubs the live-test trigger vars (2026-07-05 false-
   assert.match(src, /_artifacts[/", ]+release-green/, "logs must land in _artifacts/release-green");
 });
 
-test("pre-flight runs the slow suites CONCURRENTLY (v3.8.45 perf — was ~1h serial)", async () => {
+test("pre-flight runs the heavy lanes ONE AT A TIME, build last (2026-12-11 runner death)", async () => {
   const fs = await import("node:fs");
   const src = fs.readFileSync(
     new URL("../../scripts/quality/validate-release-green.mjs", import.meta.url),
     "utf8"
   );
-  // main() must be async and the slow suites (unit/vitest/integration/pack-artifact)
-  // must run via a single Promise.all over runAsync — not four sequential hardCmd calls.
-  assert.match(src, /async function main\(\)/, "main must be async to await the parallel wave");
+  // The 2026-12-11 scheduled sweep on `ubuntu-latest` (4 vCPU / 16 GB) ran the four lanes as
+  // one Promise.all wave: the package build's 14-16 GB working set next to a unit suite with
+  // `--max-old-space-size=8192` and `--test-concurrency=4`. The step stayed silent for 57 min
+  // and the runner died ("hosted runner lost communication"). Lanes now run sequentially.
+  assert.match(src, /async function main\(\)/, "main must be async to await each lane");
   assert.match(src, /const execFileAsync = promisify\(execFile\)/, "async runner must exist");
-  assert.match(src, /await Promise\.all\(\s*slow\.map\(/, "slow suites must run concurrently");
-  // The four slow-gate ids must all be present in the parallel wave.
-  for (const id of ["unit", "vitest", "integration", "pack-artifact"]) {
-    assert.ok(src.includes(`id: "${id}"`), `slow gate ${id} must be in the parallel wave`);
-  }
+  assert.doesNotMatch(src, /Promise\.all\(\s*slow\.map\(/, "no parallel wave of heavy lanes");
+  assert.match(
+    src,
+    /for \(const g of slow\) \{\s*announce\(g\.label\);\s*const result = await runAsync\(/,
+    "each heavy lane must be awaited before the next one starts"
+  );
+  // A ~1 h sequence must not be silent: the announce line must precede each lane.
+  assert.match(src, /for \(const g of slow\) \{\s*announce\(/, "each lane announces itself");
+  const wave = src.slice(src.indexOf("const slow = ["), src.indexOf("for (const g of slow)"));
+  const order = ["unit", "integration", "vitest", "pack-artifact"].map((id) =>
+    wave.indexOf(`id: "${id}"`)
+  );
+  assert.ok(
+    order.every((at) => at >= 0),
+    `every heavy lane is planned: ${order}`
+  );
+  assert.deepEqual(
+    [...order].sort((a, b) => a - b),
+    order,
+    "unit → integration → vitest → package build (build alone, last)"
+  );
+  // check:pack-artifact builds dist/ via build:cli (measured up to 52min + packing); the old
+  // 20min ceiling could not pass. Keep a ceiling that still catches a genuine hang.
+  assert.match(wave, /timeout: 60 \* 60 \* 1000/, "the build lane keeps a 60min hang ceiling");
   // Each still saves its per-gate log for red diagnosis without a re-run.
-  assert.match(src, /slow\.forEach\([\s\S]*?saveGateLog\(g\.id/, "each slow gate persists its log");
+  assert.match(
+    src,
+    /for \(const g of slow\)[\s\S]*?saveGateLog\(g\.id/,
+    "each lane persists its log"
+  );
 });
 
 test("pre-flight runs tarball boot only after the package artifact builder completes", async () => {
@@ -244,14 +269,11 @@ test("pre-flight runs tarball boot only after the package artifact builder compl
     new URL("../../scripts/quality/validate-release-green.mjs", import.meta.url),
     "utf8"
   );
-  const parallelWave = src.indexOf("const slowResults = await Promise.all");
+  const laneLoop = src.indexOf("for (const g of slow)");
   const packBoot = src.indexOf('id: "pack-boot"');
 
-  assert.ok(parallelWave >= 0, "the parallel slow-gate wave must exist");
-  assert.ok(
-    packBoot > parallelWave,
-    "pack-boot must be declared after the parallel artifact build"
-  );
+  assert.ok(laneLoop >= 0, "the sequential slow-lane loop must exist");
+  assert.ok(packBoot > laneLoop, "pack-boot must be declared after the artifact build lane");
   assert.match(
     src,
     /packArtifactResult[\s\S]*?check:pack-boot/,

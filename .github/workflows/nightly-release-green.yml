@@ -69,6 +69,12 @@ jobs:
     # no local noauth CLIs => zero machine-specific false positives) and no contention.
     # Nightly cron normally finds the var false (VM off) and falls back to hosted.
     runs-on: ${{ (vars.USE_VPS_RUNNER == 'true' && fromJSON('["self-hosted","omni-release"]')) || 'ubuntu-latest' }}
+    # A hang must end as a red with its logs intact, not as a 6h zombie: the full sweep runs
+    # unit (~65-105min on 4 vCPU) → integration (~25min) → vitest (~10min) → package build
+    # (~30-60min) one lane at a time (see the lanes note in validate-release-green.mjs), so the
+    # nominal sweep is ~2-3h. 330min sits above the sum of the lane ceilings + the static gates,
+    # which is the only thing this cap may cover.
+    timeout-minutes: 330
     env:
       JWT_SECRET: ci-nightly-secret-with-sufficient-length-for-validation
       API_KEY_SECRET: ci-nightly-api-key-secret-long
@@ -143,10 +149,16 @@ jobs:
             MODE="--with-build --full-ci"
           fi
           echo "[release-green] mode: $MODE (event: $EVENT_NAME)"
+          # Keep the JSON report in a file while stderr streams to the step log: when a runner
+          # dies (2026-12-11: 57 min silent, then "hosted runner lost communication", log
+          # lost), the only surviving evidence is what the step already printed. The fd swap
+          # sends stdout→fd3 (the JSON file) and stderr→`tee` (file + live log), and the
+          # pipeline makes bash wait for `tee` before the step moves on.
+          set -o pipefail
           # MODE is an intentional flag list, so word-splitting is wanted here
           # shellcheck disable=SC2086
-          node scripts/quality/validate-release-green.mjs --json --hermetic $MODE \
-            1> release-green.json 2> release-green.log
+          { node scripts/quality/validate-release-green.mjs --json --hermetic $MODE \
+              2>&1 1>&3 3>&- | tee -a release-green.log >&2; } 3> release-green.json
           echo "exit=$?" >> "$GITHUB_OUTPUT"
           echo "------- report -------"
           cat release-green.log
