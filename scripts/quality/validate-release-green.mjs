@@ -414,6 +414,41 @@ async function main() {
   // a hang and got the pre-flight killed before it surfaced the unit reds (the v3.8.42 miss).
   const announce = (label) => process.stderr.write(`▶ ${label}…\n`);
 
+  // Resource telemetry at every heavy-lane boundary. The 2026-12-11 dispatch lost the runner
+  // 4:54 into the package build (exit 143, "received a shutdown signal") after unit, integration
+  // and vitest had all passed on the same box — and the log could not say whether the disk or
+  // the memory ran out, or whether the VM was reclaimed. One line per lane makes the next death
+  // an answer instead of another guess: `disk avail` is the space left on /, `RAM avail` is
+  // MemAvailable, and `top` names the three biggest resident processes (a leaked post-test
+  // process would show up there before the build needs the box back).
+  const readCmd = (cmd, args) => {
+    try {
+      return execFileSync(cmd, args, { encoding: "utf8", timeout: 10_000 });
+    } catch {
+      return "";
+    }
+  };
+  const logResources = (label) => {
+    const dfLine = readCmd("df", ["-Pk", "/"]).trim().split("\n").pop() || "";
+    const diskAvailMb = Math.round(Number(dfLine.split(/\s+/)[3]) / 1024);
+    const memLine = readCmd("free", ["-m"])
+      .split("\n")
+      .find((l) => l.startsWith("Mem:"));
+    const memAvailMb = memLine ? Number(memLine.trim().split(/\s+/)[6]) : NaN;
+    const top = readCmd("ps", ["-eo", "rss=,comm=", "--sort=-rss", "--no-headers"])
+      .trim()
+      .split("\n")
+      .slice(0, 3)
+      .map((l) => {
+        const [rss, comm] = l.trim().split(/\s+/);
+        return `${comm} ${Math.round(Number(rss) / 1024)}MB`;
+      })
+      .join(", ");
+    const disk = Number.isFinite(diskAvailMb) ? `${diskAvailMb}MB` : "?";
+    const mem = Number.isFinite(memAvailMb) ? `${memAvailMb}MB` : "?";
+    process.stderr.write(`· [${label}] disk avail ${disk} · RAM avail ${mem} · top: ${top}\n`);
+  };
+
   const hardCmd = (id, label, cmd, cmdArgs, opts) => {
     announce(label);
     const { code, out } = run(cmd, cmdArgs, opts);
@@ -685,6 +720,7 @@ async function main() {
     const slowResults = [];
     for (const g of slow) {
       announce(g.label);
+      logResources(g.id);
       const result = await runAsync(npmCmd, g.args, { timeout: g.timeout });
       saveGateLog(g.id, result.out);
       slowResults.push(result);

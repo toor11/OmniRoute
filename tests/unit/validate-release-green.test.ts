@@ -234,11 +234,13 @@ test("pre-flight runs the heavy lanes ONE AT A TIME, build last (2026-12-11 runn
   assert.doesNotMatch(src, /Promise\.all\(\s*slow\.map\(/, "no parallel wave of heavy lanes");
   assert.match(
     src,
-    /for \(const g of slow\) \{\s*announce\(g\.label\);\s*const result = await runAsync\(/,
+    /for \(const g of slow\) \{\s*announce\(g\.label\);\s*logResources\(g\.id\);\s*const result = await runAsync\(/,
     "each heavy lane must be awaited before the next one starts"
   );
-  // A ~1 h sequence must not be silent: the announce line must precede each lane.
+  // A ~1 h sequence must not be silent: each lane announces itself and logs the box's
+  // remaining disk/RAM, so a death inside a lane is attributable (2026-12-11).
   assert.match(src, /for \(const g of slow\) \{\s*announce\(/, "each lane announces itself");
+  assert.match(src, /const logResources = \(label\) =>/, "each lane logs disk/RAM headroom");
   const wave = src.slice(src.indexOf("const slow = ["), src.indexOf("for (const g of slow)"));
   const order = ["unit", "integration", "vitest", "pack-artifact"].map((id) =>
     wave.indexOf(`id: "${id}"`)
