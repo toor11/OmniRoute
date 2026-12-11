@@ -2,7 +2,9 @@
 // Blocks TypeScript 7 diagnostic regressions without requiring the existing
 // migration backlog to be clean. The PR base and checked-out head are compiled
 // with the same compiler and tsconfig, then compared as duplicate-preserving
-// multisets of: relative file | TS code | normalized message.
+// multisets of: relative file | TS code | normalized message. When the base
+// lockfile differs and cannot be installed (npm ci fails), the comparison falls
+// back to the head worktree's node_modules with a warning instead of failing.
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -155,6 +157,9 @@ function linkDependencies(baseRoot) {
   const target = path.join(baseRoot, "node_modules");
   if (!fs.existsSync(source)) throw new Error("node_modules is missing; run npm ci first");
 
+  // A failed `npm ci` can leave a partial tree behind; start from scratch so the
+  // symlink pass never trips over an existing directory.
+  fs.rmSync(target, { recursive: true, force: true });
   fs.mkdirSync(target);
   for (const entry of fs.readdirSync(source)) {
     if (entry === "@omniroute") continue;
@@ -254,8 +259,23 @@ function main() {
     if (add.status !== 0) throw new Error(`cannot create base worktree: ${add.stderr.trim()}`);
     worktreeAdded = true;
 
-    if (sameLockfile(baseRoot)) linkDependencies(baseRoot);
-    else installBaseDependencies(baseRoot);
+    if (sameLockfile(baseRoot)) {
+      linkDependencies(baseRoot);
+    } else {
+      try {
+        installBaseDependencies(baseRoot);
+      } catch (error) {
+        // A base lockfile that npm cannot install (e.g. drift that this very PR
+        // fixes, or a transient registry failure) must not fail the whole gate:
+        // the head worktree already has the dependency tree this PR ships with,
+        // and the comparison only needs compilable sources on both sides.
+        console.warn(
+          `[ts7-ratchet] WARN — base npm ci failed (${error instanceof Error ? error.message : String(error)}); ` +
+            "comparing against the head worktree's node_modules instead."
+        );
+        linkDependencies(baseRoot);
+      }
+    }
 
     console.log(
       `[ts7-ratchet] TypeScript ${compilerVersion}; base=${baseCommit}; config=${tsconfig}`

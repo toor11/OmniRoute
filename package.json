@@ -403,7 +403,8 @@
     "typescript-eslint": "^8.67.0",
     "vitest": "^4.1.7",
     "wait-on": "^9.1.0",
-    "wtfnode": "^0.10.1"
+    "wtfnode": "^0.10.1",
+    "yaml": "^2.9.0"
   },
   "lint-staged": {
     "*.{js,jsx,ts,tsx,mjs}": [
