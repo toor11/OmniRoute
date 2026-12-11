@@ -69,12 +69,13 @@ jobs:
     # no local noauth CLIs => zero machine-specific false positives) and no contention.
     # Nightly cron normally finds the var false (VM off) and falls back to hosted.
     runs-on: ${{ (vars.USE_VPS_RUNNER == 'true' && fromJSON('["self-hosted","omni-release"]')) || 'ubuntu-latest' }}
-    # A hang must end as a red with its logs intact, not as a 6h zombie: the full sweep runs
-    # unit (~65-105min on 4 vCPU) → integration (~25min) → vitest (~10min) → package build
-    # (~30-60min) one lane at a time (see the lanes note in validate-release-green.mjs), so the
-    # nominal sweep is ~2-3h. 330min sits above the sum of the lane ceilings + the static gates,
-    # which is the only thing this cap may cover.
-    timeout-minutes: 330
+    # A hang must end as a red with its logs intact, not as a 6h zombie: the sweep runs the
+    # static gates → unit (~65-105min on 4 vCPU) → integration (~25min) → vitest (~10min)
+    # one lane at a time (see the lanes note in validate-release-green.mjs), so the nominal
+    # sweep is ~1.5-2.5h. 240min sits above the sum of the lane ceilings + the static gates,
+    # which is the only thing this cap may cover. The package build is NOT here — it has its
+    # own job below (it is the lane that killed the runner: see `pack-artifact`).
+    timeout-minutes: 240
     env:
       JWT_SECRET: ci-nightly-secret-with-sufficient-length-for-validation
       API_KEY_SECRET: ci-nightly-api-key-secret-long
@@ -138,15 +139,18 @@ jobs:
           # --hermetic: scrub live-test trigger vars (self-hosted runner may carry
           # operator env; hosted ignores the unknown flag before #6300 lands).
           # push → --quick: fast HARD gates only (~5-8min), per-merge signal.
-          # schedule/dispatch → --with-build --full-ci: ALSO run every static gate from
-          # ci.yml's gate jobs (lint, quality-gate, quality-extended, docs-sync-strict,
-          # pr-test-policy) + build + full suites. PRs into release/** only get the
-          # fast-gates, so these accrue silently and explode in layers on the release PR
-          # (v3.8.46: 11 static base-reds leaked).
+          # schedule/dispatch → --full-ci: ALSO run every static gate from ci.yml's gate
+          # jobs (lint, quality-gate, quality-extended, docs-sync-strict, pr-test-policy) +
+          # the full suites. PRs into release/** only get the fast-gates, so these accrue
+          # silently and explode in layers on the release PR (v3.8.46: 11 static base-reds
+          # leaked). The package build is deliberately NOT part of this step: it lives in
+          # the `pack-artifact` job, on its own runner — on 2026-12-11 two sweeps reached
+          # it with every other lane green and the runner died 4:51 / 4:54 into the build
+          # (see the job's comment).
           if [ "$EVENT_NAME" = "push" ]; then
             MODE="--quick"
           else
-            MODE="--with-build --full-ci"
+            MODE="--full-ci"
           fi
           echo "[release-green] mode: $MODE (event: $EVENT_NAME)"
           # Keep the JSON report in a file while stderr streams to the step log: when a runner
@@ -343,6 +347,130 @@ jobs:
           path: |
             main-green.json
             main-green.log
+          if-no-files-found: ignore
+
+  # ── Package-artifact lane (2026-12-12) ────────────────────────────────────
+  # `check:pack-artifact` is the only lane that builds `dist/` (via `build:cli`, which needs
+  # ~14-16 GB), and it is the only lane that has ever killed a runner. Two full sweeps on
+  # 2026-12-11 reached it with every other lane green and the box demonstrably healthy — 77 GB
+  # free on `/`, 14.1 GB free RAM, no leaked process in `top` — and the runner answered
+  # "received a shutdown signal" (exit 143) 4:54 and 4:51 into the build. A third run lost the
+  # runner mid-sweep ("lost communication with the server"). The same commit builds on a fresh
+  # `ubuntu-latest` in 18 min (`Build App`), so the lane is sound and the four suites + build in
+  # one job are not. It therefore runs here, alone, on its own runner — the shape ci.yml already
+  # uses for its build job.
+  #
+  # No stdout redirection on purpose: the release-green step needs the fd swap because its
+  # stdout IS the JSON verdict, but this job must stream the build live so a death leaves the
+  # compiler output that explains it.
+  pack-artifact:
+    name: Package artifact (fresh runner)
+    # Schedule/dispatch only: the push path is the ~5-8min --quick signal and never ran the
+    # build. A push-triggered build here would pay ~25min per merge for nothing new.
+    if: ${{ github.event_name != 'push' }}
+    runs-on: ${{ (vars.USE_VPS_RUNNER == 'true' && fromJSON('["self-hosted","omni-release"]')) || 'ubuntu-latest' }}
+    # check:pack-artifact's build has been measured at up to 52 min plus ~8 min of packing;
+    # 150min leaves room for a slower hosted box while still ending a hang as a red.
+    timeout-minutes: 150
+    env:
+      JWT_SECRET: ci-nightly-secret-with-sufficient-length-for-validation
+      API_KEY_SECRET: ci-nightly-api-key-secret-long
+      DISABLE_SQLITE_AUTO_BACKUP: "true"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve active release branch
+        id: branch
+        env:
+          INPUT_BRANCH: ${{ github.event.inputs.branch }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUSHED_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_BRANCH:-}" ]; then
+            TARGET="$INPUT_BRANCH"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            TARGET="$PUSHED_REF"
+          else
+            TARGET=$(git for-each-ref --format='%(refname:short)' 'refs/remotes/origin/release/v*' \
+              | sed 's#origin/##' \
+              | sort -t/ -k2 -V \
+              | tail -1)
+          fi
+          if [ -z "$TARGET" ]; then echo "No release/v* branch found"; exit 1; fi
+          if ! printf '%s' "$TARGET" | grep -qE '^release/v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Refusing non-canonical branch name: $TARGET"; exit 1
+          fi
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          echo "Active release branch: $TARGET"
+
+      - name: Checkout the release branch
+        env:
+          TARGET: ${{ steps.branch.outputs.target }}
+        run: |
+          set -euo pipefail
+          git checkout "$TARGET"
+          git log -1 --oneline
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+
+      - uses: ./.github/actions/npm-ci-retry
+
+      - name: Package artifact + tarball boot-smoke
+        run: |
+          set -o pipefail
+          {
+            echo "▶ Package artifact (npm pack policy)…"
+            npm run check:pack-artifact
+            echo "▶ Tarball boot-smoke (installed CLI serves /health)…"
+            npm run check:pack-boot
+          } 2>&1 | tee pack-artifact.log
+
+      - name: Open / update tracking issue on HARD failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ steps.branch.outputs.target }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="🔴 Release branch not green: ${TARGET}"
+          {
+            echo "The **package-artifact** lane failed on \`${TARGET}\` (\`check:pack-artifact\` /"
+            echo "\`check:pack-boot\`). It runs on its own runner because it was the lane that"
+            echo "kept killing the shared one — so this is a real build/pack defect, not the"
+            echo "old runner-death pattern."
+            echo ""
+            echo "**Run:** ${RUN_URL}"
+            echo ""
+            echo '```'
+            tail -40 pack-artifact.log 2>/dev/null || echo "(no log captured)"
+            echo '```'
+          } > issue-body.md
+
+          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "in:title $TITLE" --json number --jq '.[0].number' 2>/dev/null || echo "")
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body-file issue-body.md
+            echo "Updated existing issue #$EXISTING"
+          elif gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --label base-red --body-file issue-body.md; then
+            echo "Opened tracking issue"
+          else
+            echo "::warning::Could not open the tracking issue (issues disabled or label missing). The run above carries the failure detail."
+          fi
+
+      - name: Upload pack log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pack-artifact-log
+          path: pack-artifact.log
           if-no-files-found: ignore
 
   # ── Banking lane (#8584) ──────────────────────────────────────────────────

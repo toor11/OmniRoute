@@ -501,3 +501,41 @@ test("the --full-ci loop classifies from the curated results, not a hardcoded ki
     "--full-ci must classify each ci.yml gate through fullCiKindFor()"
   );
 });
+
+test("the package build runs in its own job, not next to the suites (2026-12-11 runner deaths)", async () => {
+  const fs = await import("node:fs");
+  const workflow = fs.readFileSync(
+    new URL("../../.github/workflows/nightly-release-green.yml", import.meta.url),
+    "utf8"
+  );
+  const start = workflow.indexOf("\n  release-green:\n");
+  assert.ok(start > 0, "the release-green job must exist");
+  const mainGreen = workflow.indexOf("\n  main-green:\n");
+  const validateJob = workflow.slice(start, mainGreen);
+
+  // Two full sweeps on 2026-12-11 reached `check:pack-artifact` with every other lane green
+  // and the box healthy (77 GB disk, 14.1 GB RAM free, no leaked process) and the runner died
+  // 4:51 / 4:54 into the build (exit 143, "received a shutdown signal"). The same commit builds
+  // on a fresh ubuntu-latest in 18 min (Build App), so the build gets its own runner instead of
+  // sharing one with four test suites.
+  assert.doesNotMatch(
+    validateJob,
+    /--with-build/,
+    "the long validation job must not carry the package build"
+  );
+  assert.match(validateJob, /MODE="--full-ci"/, "schedule/dispatch runs the static gates + suites");
+
+  const packStart = workflow.indexOf("\n  pack-artifact:\n");
+  assert.ok(packStart > 0, "a dedicated pack-artifact job must exist");
+  assert.ok(
+    packStart < workflow.indexOf("\n  bank-ratchet-shrinks:\n"),
+    "the pack job is a first-class job, not a step"
+  );
+  const packJob = workflow.slice(packStart, workflow.indexOf("\n  # ── Banking lane", packStart));
+  assert.match(packJob, /npm run check:pack-artifact/, "it builds the package artifact");
+  assert.match(packJob, /npm run check:pack-boot/, "and boots the packed tarball");
+  assert.match(packJob, /if: \$\{\{ github\.event_name != 'push' \}\}/, "push stays on --quick");
+  // The build must stream live: the fd swap exists only because the gate step's stdout is the
+  // JSON verdict, and it is exactly what hid the build output across both runner deaths.
+  assert.doesNotMatch(packJob, /1>&3/, "the pack job must not hide its stdout in a file");
+});
