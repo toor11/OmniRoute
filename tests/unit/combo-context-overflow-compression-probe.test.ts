@@ -43,7 +43,15 @@ test.after(() => {
   } else {
     process.env.DATA_DIR = ORIGINAL_DATA_DIR;
   }
-  fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
+  // The DB/file-logging writers can still be flushing into the temp DATA_DIR when this hook
+  // runs, which makes a plain recursive rm race with them and fail with ENOTEMPTY (seen on the
+  // PR #2 fast-path shard 4/4, 2026-12-12: `Error: ENOTEMPTY, Directory not empty:
+  // '/tmp/omniroute-combo-overflow-compress-…'` raised from this very line, reddening a run
+  // whose other 3 shards were green). Node retries ENOTEMPTY/EBUSY/EPERM with a linear backoff
+  // when maxRetries is set; same pattern as tests/unit/cli-combo-command.test.ts. The class is
+  // documented in tests/_setup/isolateDataDir.ts ("worker threads can outlive a test's
+  // temporary DATA_DIR cleanup").
+  fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 test.beforeEach(() => {
