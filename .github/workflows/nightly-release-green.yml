@@ -350,33 +350,62 @@ jobs:
           if-no-files-found: ignore
 
   # ── Package-artifact lane (2026-12-12) ────────────────────────────────────
-  # `check:pack-artifact` is the only lane that builds `dist/` (via `build:cli`, which needs
-  # ~14-16 GB), and it is the only lane that has ever killed a runner. Two full sweeps on
-  # 2026-12-11 reached it with every other lane green and the box demonstrably healthy — 77 GB
-  # free on `/`, 14.1 GB free RAM, no leaked process in `top` — and the runner answered
-  # "received a shutdown signal" (exit 143) 4:54 and 4:51 into the build. A third run lost the
-  # runner mid-sweep ("lost communication with the server"). The same commit builds on a fresh
-  # `ubuntu-latest` in 18 min (`Build App`), so the lane is sound and the four suites + build in
-  # one job are not. It therefore runs here, alone, on its own runner — the shape ci.yml already
-  # uses for its build job.
+  # `check:pack-artifact` is the only lane that builds `dist/`. The 2026-12-11 sweeps kept
+  # dying inside that build — "received a shutdown signal" (exit 143) 4:54, 4:51 and, on a
+  # fresh runner with no suites in front of it, 3:52 after `Creating an optimized production
+  # build ...`. Telemetry cleared the obvious suspects (77 GB free on `/`, 14.1 GB RAM free,
+  # no leaked process in `top`), and the fresh-runner death proved it was not the shared job
+  # either: it is MEMORY. `Build App` compiles the identical tree on the identical image and
+  # survives because it first does two things this job did not: it adds a 10 GB swapfile and
+  # raises the heap to 12 GB (`build.yml`), and it logs `Swap: 9Gi` before the build. The
+  # compile finishes in 4.8 min — the lane died at 3:52, i.e. just before the peak passed.
+  #
+  # So the swap + heap here are not belt-and-braces, they are the fix, and they are copied
+  # from build.yml rather than re-derived. This job also runs the real `build:release`
+  # sequence (`build` → `build:cli` → `write-build-sha`), because `check:pack-artifact` only
+  # skips the build when `dist/` is complete AND checks provenance against `dist/BUILD_SHA`;
+  # without the stamp it fails as `missing-sha`. `OMNIROUTE_RELEASE_REF` names the release
+  # branch as the ancestry line: the probe defaults to `origin/main`, which does not exist in
+  # this fork (verified: it reports off-release-line and exits 1).
   #
   # No stdout redirection on purpose: the release-green step needs the fd swap because its
-  # stdout IS the JSON verdict, but this job must stream the build live so a death leaves the
-  # compiler output that explains it.
+  # stdout IS the JSON verdict, but this job must stream the build live — that is what turned
+  # "the runner died somewhere in 57 silent minutes" into "it died 3:52 into the compile".
   pack-artifact:
     name: Package artifact (fresh runner)
     # Schedule/dispatch only: the push path is the ~5-8min --quick signal and never ran the
     # build. A push-triggered build here would pay ~25min per merge for nothing new.
     if: ${{ github.event_name != 'push' }}
     runs-on: ${{ (vars.USE_VPS_RUNNER == 'true' && fromJSON('["self-hosted","omni-release"]')) || 'ubuntu-latest' }}
-    # check:pack-artifact's build has been measured at up to 52 min plus ~8 min of packing;
-    # 150min leaves room for a slower hosted box while still ending a hang as a red.
+    # build:release ~18 min + the pack policy + the tarball boot; 150min still ends a hang
+    # as a red instead of holding the runner.
     timeout-minutes: 150
     env:
       JWT_SECRET: ci-nightly-secret-with-sufficient-length-for-validation
       API_KEY_SECRET: ci-nightly-api-key-secret-long
       DISABLE_SQLITE_AUTO_BACKUP: "true"
+      # Same memory ceiling build.yml uses for the same build (see the comment above).
+      NODE_OPTIONS: "--max-old-space-size=12288"
+      OMNIROUTE_BUILD_MEMORY_MB: "12288"
+      OMNIROUTE_USE_TURBOPACK: "1"
     steps:
+      # The compile peak is above the 16 GB the hosted box gives us; without swap the runner
+      # is killed ~4 min in. Identical to build.yml's first step.
+      #
+      # Hosted only: build.yml runs on `ubuntu-latest` and never faces this, but if
+      # USE_VPS_RUNNER is ever flipped this job lands on a dedicated VPS whose own swap must
+      # not be torn down and re-pointed at /mnt by a CI step.
+      - name: Expand virtual memory (the build peaks above this box)
+        if: ${{ vars.USE_VPS_RUNNER != 'true' }}
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile
+          sudo fallocate -l 10G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=10240
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -422,7 +451,19 @@ jobs:
 
       - uses: ./.github/actions/npm-ci-retry
 
+      - name: Build the release artifact
+        run: |
+          set -o pipefail
+          echo "▶ Build the release artifact (node scripts/build/build-next-isolated.mjs + build:cli + write-build-sha)…"
+          npm run build:release 2>&1 | tee pack-artifact.log
+
       - name: Package artifact + tarball boot-smoke
+        env:
+          # check:pack-artifact refuses an unstamped artifact (missing-sha) and checks the
+          # build SHA's ancestry. Its probe defaults to `origin/main`, which this fork does
+          # not have; the release line here IS the active release branch (verified: with
+          # origin/main it reports off-release-line and exits 1, with the branch it passes).
+          OMNIROUTE_RELEASE_REF: origin/${{ steps.branch.outputs.target }}
         run: |
           set -o pipefail
           {
@@ -430,7 +471,7 @@ jobs:
             npm run check:pack-artifact
             echo "▶ Tarball boot-smoke (installed CLI serves /health)…"
             npm run check:pack-boot
-          } 2>&1 | tee pack-artifact.log
+          } 2>&1 | tee -a pack-artifact.log
 
       - name: Open / update tracking issue on HARD failure
         if: failure()

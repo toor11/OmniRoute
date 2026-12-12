@@ -539,3 +539,47 @@ test("the package build runs in its own job, not next to the suites (2026-12-11 
   // JSON verdict, and it is exactly what hid the build output across both runner deaths.
   assert.doesNotMatch(packJob, /1>&3/, "the pack job must not hide its stdout in a file");
 });
+
+test("the package build gets the memory it needs, exactly as Build App does (2026-12-11 deaths)", async () => {
+  const fs = await import("node:fs");
+  const workflow = fs.readFileSync(
+    new URL("../../.github/workflows/nightly-release-green.yml", import.meta.url),
+    "utf8"
+  );
+  const packStart = workflow.indexOf("\n  pack-artifact:\n");
+  assert.ok(packStart > 0, "a dedicated pack-artifact job must exist");
+  const packJob = workflow.slice(packStart, workflow.indexOf("\n  # ── Banking lane", packStart));
+
+  // `Build App` compiles the identical tree on the identical image and survives because it
+  // first adds a 10 GB swapfile and raises the heap to 12 GB (build.yml). Without them the
+  // hosted runner is killed ~4 min into the compile — measured at 4:54, 4:51 in the shared
+  // job and 3:52 on a fresh runner with nothing else running.
+  assert.match(
+    packJob,
+    /fallocate -l 10G \/mnt\/swapfile/,
+    "the build needs the same 10 GB swapfile build.yml creates"
+  );
+  assert.match(packJob, /sudo swapon \/mnt\/swapfile/, "the swapfile must actually be enabled");
+  // Hosted-only: on a self-hosted VPS this step would swapoff -a and re-point the host's swap
+  // at /mnt/swapfile, which no CI job may do to a shared box.
+  assert.match(
+    packJob,
+    /if: \$\{\{ vars\.USE_VPS_RUNNER != 'true' \}\}/,
+    "the swap reconfiguration is hosted-only"
+  );
+  assert.match(
+    packJob,
+    /OMNIROUTE_BUILD_MEMORY_MB: "12288"/,
+    "and the same 12 GB heap ceiling build.yml passes"
+  );
+  // check:pack-artifact skips the build only when dist/ is complete, and it fails an
+  // unstamped artifact as missing-sha; its ancestry probe defaults to origin/main, which
+  // this fork does not have. So the job must run the real build:release (which stamps
+  // dist/BUILD_SHA) and name the release branch as the release line.
+  assert.match(packJob, /npm run build:release/, "the job builds and stamps the release artifact");
+  assert.match(
+    packJob,
+    /OMNIROUTE_RELEASE_REF: origin\//,
+    "the provenance probe must be pointed at the release branch, not origin/main"
+  );
+});
